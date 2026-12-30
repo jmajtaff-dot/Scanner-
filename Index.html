@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes"><title>Prop Scanner</title>
+<style>
+body{background:#070708;color:#fff;font:15px system-ui,sans-serif;margin:0 auto;max-width:600px;padding:10px}
+.c{background:#131317;border:1px solid #2a2a30;border-radius:12px;padding:12px;margin:8px 0}
+.g{border-color:#7aae66}.r{border-color:#de5555}.y{border-color:#f3c949}
+button,input{font-size:16px;min-height:44px;border-radius:8px;border:1px solid #333;background:#070708;color:#fff;padding:6px 10px;box-sizing:border-box}
+button{background:#2f71e3;width:100%;margin-top:8px}h3{margin:16px 0 4px}small{color:#999}b.big{font-size:19px}label{display:block;margin:6px 0}label input{width:100%}
+</style></head><body>
+<div class="c" id="top"></div>
+<div id="status" class="c">Starting…</div>
+<button id="snd">Turn on alerts</button>
+<h3>My trades</h3><div id="pos"></div>
+<h3>Breaking out now</h3><div id="now"></div>
+<h3>Get ready</h3><div id="ready"></div>
+<details class="c"><summary>Account settings</summary><div id="cfg"></div><button id="save">Save</button></details>
+<script>
+const COINS="AAVE:5 ADA:5 ALGO:2 APT:5 ARB:5 ASTER:5 ATOM:2 AVAX:5 BCH:5 BNB:2 BONK:2 BTC:10 CL:5 COPPER:10 CRV:5 DOGE:5 DOT:5 ENA:3 ETC:5 ETH:5 ETHFI:2 FARTCOIN:2 FIL:5 FLOKI:2 GOLD:5 GRASS:2 HBAR:5 HYPE:3 ICP:2 INJ:5 JTO:3 JUP:2 KAITO:2 LDO:5 LIGHTER:2 LINK:5 LTC:5 MON:2 MOODENG:2 NEAR:3 ONDO:3 OP:2 PENDLE:2 PENGU:3 PEPE:3 POL:2 POPCAT:2 PUMP:3 RENDER:2 S:2 S&P500:10 SHIB:3 SILVER:5 SOL:2 STX:2 SUI:5 TAO:5 TIA:2 TRUMP:5 TRX:5 UNI:5 VIRTUAL:2 WIF:2 WLD:3 XLM:2 XPL:3 XRP:2 XYZ100:10 ZEC:3 ZRO:2";
+const LEV=Object.fromEntries(COINS.split(" ").map(x=>x.split(":"))), LIST=Object.keys(LEV);
+const ALT={PEPE:["kPEPE",.001],SHIB:["kSHIB",.001],BONK:["kBONK",.001],FLOKI:["kFLOKI",.001],LIGHTER:["LIT",1],GOLD:["xyz:GOLD",1],SILVER:["xyz:SILVER",1],CL:["xyz:CL",1],COPPER:["xyz:COPPER",1],"S&P500":["xyz:SP500",1],XYZ100:["xyz:XYZ100",1]};
+const MACRO=["GOLD","SILVER","CL","COPPER","S&P500","XYZ100"];
+let S={cfg:{size:5000,balance:4983,dayStart:4983,dailyPct:3,maxPct:6,targetPct:10,risk:35,capPct:30,feePct:.04,maxTrades:3},pos:[],closed:[],day:"",seen:{}};
+try{const x=JSON.parse(localStorage.getItem("propscan"));if(x)S={...S,...x}}catch(e){}
+const $=id=>document.getElementById(id),save=()=>localStorage.setItem("propscan",JSON.stringify(S));
+const px=n=>+n.toPrecision(5),money=n=>(n<0?"-$":"$")+Math.abs(n).toFixed(2),wait=ms=>new Promise(r=>setTimeout(r,ms));
+let D={},sig={},bad={},btcUp=null,audio,lastOk=0,lastPos=0,done=0;
+
+function alertMe(key,msg){
+  if(Date.now()-(S.seen[key]||0)<36e5)return; S.seen[key]=Date.now();save();
+  try{if(audio){audio.resume();const o=audio.createOscillator();o.connect(audio.destination);o.start();o.stop(audio.currentTime+.5)}}catch(e){}
+  try{navigator.vibrate&&navigator.vibrate([300,150,300])}catch(e){}
+  try{window.Notification&&Notification.permission==="granted"&&new Notification(msg)}catch(e){}
+}
+async function get(sym){
+  await wait(1300); // stay under the data rate limit
+  try{
+    const [coin,m]=ALT[sym]||[sym,1],now=Date.now();
+    const res=await fetch("https://api.hyperliquid.xyz/info",{method:"POST",headers:{"Content-Type":"application/json"},signal:AbortSignal.timeout(10000),
+      body:JSON.stringify({type:"candleSnapshot",req:{coin,interval:"15m",startTime:now-230*9e5,endTime:now}})});
+    if(!res.ok)throw 0;
+    const all=(await res.json()).map(k=>({t:k.t,T:k.T,o:k.o*m,h:k.h*m,l:k.l*m,c:k.c*m,v:+k.v}));
+    if(all.length<100||now-all.at(-1).t>18e5)throw 0;
+    D[sym]={bars:all.filter(b=>b.T<now),all,live:all.at(-1).c,at:now};delete bad[sym];lastOk=now;return D[sym];
+  }catch(e){delete D[sym];delete sig[sym];bad[sym]=1}
+}
+const avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
+const ema=(b,n)=>b.reduce((e,x,i)=>i?e+(x.c-e)*2/(n+1):x.c,0);
+function rsi(b){let g=0,l=0;b.slice(1).forEach((x,i)=>{const d=x.c-b[i].c,k=Math.min(i+1,14);g+=(Math.max(d,0)-g)/k;l+=(Math.max(-d,0)-l)/k});return l?100-100/(1+g/l):100}
+const atr=b=>b.slice(1).reduce((a,x,i)=>a+(Math.max(x.h-x.l,Math.abs(x.h-b[i].c),Math.abs(x.l-b[i].c))-a)/Math.min(i+1,14),0);
+
+function scanOne(sym,d){
+  delete sig[sym];
+  const b=d.bars,c=b.at(-1).c,p=b.at(-2).c,a=atr(b),e50=ema(b,50),e200=ema(b,200),R=rsi(b);
+  const vAvg=avg(b.slice(-21,-1).map(x=>x.v)),vr=b.at(-1).v/vAvg,build=avg(b.slice(-3).map(x=>x.v))/vAvg;
+  const coil=avg(b.slice(-8).map(x=>x.h-x.l))<.85*avg(b.slice(-50).map(x=>x.h-x.l));
+  const edge=(set,s)=>s>0?Math.max(...set.map(x=>x.h)):Math.min(...set.map(x=>x.l));
+  for(const s of [1,-1]){
+    if(!MACRO.includes(sym)&&(btcUp===null||btcUp!==(s>0)))continue;
+    if(s*(c-e50)<=0||s*(e50-e200)<=0)continue;
+    const mom=s>0?R:100-R, old=edge(b.slice(-21,-1),s), prev=edge(b.slice(-22,-2),s);
+    let type,entry;
+    if(s*(c-old)>0&&s*(p-prev)<=0&&s*(c-old)<a&&vr>=1.5&&mom>=55&&mom<=78){type="now";entry=c}
+    else{const lvl=edge(b.slice(-20),s),gap=s*(lvl-c)/a;
+      if(gap>=0&&gap<=.75&&coil&&build>=.9&&mom>=52&&mom<=70&&s*(d.live-lvl)<0){type="ready";entry=lvl+s*.1*a}}
+    if(!type)continue;
+    const dist=Math.max(2*a,entry*.012);
+    sig[sym]={sym,s,type,entry,stop:entry-s*dist,vr,at:Date.now(),bar:b.at(-1).t};
+  }
+}
+const pnlOf=(p,x,q)=>(x-p.entry)*q*p.s-S.cfg.feePct/100*q*(x+p.entry);
+function account(){
+  const f=S.cfg;let eq=f.balance,open=0;
+  S.pos.forEach(p=>{const x=D[p.sym]?.live??p.entry;eq+=pnlOf(p,x,p.qty);open+=Math.max(0,(x-p.stop)*p.s*p.qty)});
+  const day=eq-(f.dayStart-f.size*f.dailyPct/100),max=eq-f.size*(1-f.maxPct/100);
+  return {eq,day,max,budget:S.pos.length>=f.maxTrades?0:Math.max(0,Math.min(f.risk,(Math.min(day,max)-open)/2))};
+}
+function ticket(g,budget){
+  const f=S.cfg,fee=f.feePct/100,per=Math.abs(g.entry-g.stop)+fee*(g.entry+g.stop);
+  const qty=Math.min(budget/per,f.balance*f.capPct/100/g.entry),notional=qty*g.entry;
+  if(notional<25)return null;
+  return {qty:+qty.toPrecision(4),notional,margin:notional/LEV[g.sym],loss:qty*per};
+}
+async function checkPositions(){
+  for(const p of S.pos){
+    const d=await get(p.sym);
+    if(!d){p.msg="NO DATA. Check your prop app now";alertMe("nd"+p.id,p.sym+" "+p.msg);continue}
+    const s=p.s,R=Math.abs(p.entry-p.first),since=d.all.filter(x=>x.t>=p.opened),a=atr(d.bars);
+    const best=(...v)=>s>0?Math.max(...v):Math.min(...v);
+    p.peak=best(p.peak,d.live,...since.map(x=>s>0?x.h:x.l));
+    const gain=s*(p.peak-p.entry)/R, old=p.stop;
+    if(gain>=1)p.stop=best(p.stop,p.entry*(1+s*.001));
+    if(gain>=1.5)p.stop=best(p.stop,p.peak-s*2*a);
+    const last=d.bars.at(-1), broke=last.t>=p.opened&&s*(last.c-ema(d.bars,21))<0&&s*(d.live-p.entry)<0;
+    const hit=s*(d.live-p.stop)<=0||since.some(x=>s*((s>0?x.l:x.h)-p.first)<=0);
+    if(hit){p.msg="SELL / CLOSE NOW: stop hit";alertMe("x"+p.id,p.sym+" "+p.msg)}
+    else if(broke){p.msg="SELL / CLOSE NOW: move failed";alertMe("f"+p.id,p.sym+" "+p.msg)}
+    else if(s*(d.live-p.entry)>=2*R&&!p.half){p.msg="TAKE HALF NOW: 2x your risk reached";alertMe("h"+p.id,p.sym+" "+p.msg)}
+    else {p.msg="Hold. Stop at "+px(p.stop);if(s*(p.stop-old)>R*.25)alertMe("m"+p.id+px(p.stop),p.sym+" move stop to "+px(p.stop))}
+  }
+  lastPos=Date.now();save();
+}
+function render(){
+  const A=account(),f=S.cfg;
+  $("top").innerHTML=`<b class="big">${money(A.eq)}</b> <small>estimated equity</small><br>Daily room ${money(A.day)} · Total room ${money(A.max)}<br>To target ${money(f.size*(1+f.targetPct/100)-f.balance)}${A.budget?"":"<br><b>NO NEW TRADES</b>"}`;
+  $("pos").innerHTML=S.pos.map((p,i)=>`<div class="c ${/NOW|NO DATA/.test(p.msg)?"r":"y"}"><b class="big">${p.sym} ${p.s>0?"LONG":"SHORT"}</b><br>${p.msg}<br><small>Entry ${px(p.entry)} · Now ${D[p.sym]?px(D[p.sym].live):"?"} · Qty ${p.qty}</small><button onclick="sold(${i})">I sold / closed</button></div>`).join("")||"<small>None</small>";
+  for(const type of ["now","ready"]){
+    $(type).innerHTML=Object.values(sig).filter(g=>g.type===type&&Date.now()-g.at<3e5&&!S.pos.some(p=>p.sym===g.sym)).sort((a,b)=>b.vr-a.vr).slice(0,5).map(g=>{
+      const t=A.budget&&ticket(g,A.budget);if(!t)return"";
+      alertMe(g.sym+g.type+g.s,`${type==="now"?"BREAKOUT":"GET READY"} ${g.sym} ${g.s>0?"LONG":"SHORT"} at ${px(g.entry)}`);
+      return `<div class="c ${g.s>0?"g":"r"}"><b class="big">${g.sym} ${g.s>0?"LONG":"SHORT"}</b> ${LEV[g.sym]}x<br>${type==="now"?"Enter near":"Stop-entry order at"} <b>${px(g.entry)}</b><br>Stop loss <b>${px(g.stop)}</b><br>Margin <b>${money(t.margin)}</b> (position ${money(t.notional)}, qty ${t.qty})<br>Loss at stop about ${money(t.loss)}<br><small>Volume ${g.vr.toFixed(1)}x</small><button onclick="took('${g.sym}')">I'm in this trade</button></div>`}).join("")||"<small>Nothing right now</small>";
+  }
+  const age=lastOk?Math.round((Date.now()-lastOk)/1000):null;
+  $("status").className="c "+(age===null||age>60?"r":"g");
+  $("status").innerHTML=`${age===null?"Waiting for data":"Data "+age+"s ago"} · ${done}/${LIST.length} scanned · BTC ${btcUp===null?"?":btcUp?"UP (crypto longs)":"DOWN (crypto shorts)"}${Object.keys(bad).length?"<br><small>No data: "+Object.keys(bad).join(", ")+"</small>":""}`;
+}
+window.took=sym=>{const g=sig[sym];if(!g)return;const t=ticket(g,account().budget);if(!t)return;
+  const entry=+prompt("Your actual fill price",px(g.entry)),qty=+prompt("Your actual quantity",t.qty);if(!(entry>0&&qty>0))return;
+  const stop=entry-g.s*Math.abs(g.entry-g.stop);
+  S.pos.push({id:Date.now(),opened:Date.now(),sym,s:g.s,entry,qty,first:stop,stop,peak:entry,msg:"Set your stop at "+px(stop)});save();lastPos=0;render()};
+window.sold=i=>{const p=S.pos[i],x=+prompt("Exit price",D[p.sym]?px(D[p.sym].live):""),q=+prompt("Quantity closed",p.qty);
+  if(!(x>0&&q>0&&q<=p.qty))return;const pnl=pnlOf(p,x,q);S.cfg.balance=+(S.cfg.balance+pnl).toFixed(2);S.closed.push({sym:p.sym,pnl,time:Date.now()});
+  if(q<p.qty){p.qty=+(p.qty-q).toPrecision(6);p.half=true}else S.pos.splice(i,1);save();fill();render()};
+function fill(){$("cfg").innerHTML=Object.entries(S.cfg).map(([k,v])=>`<label>${k}<input type="number" step="any" data-k="${k}" value="${v}"></label>`).join("")}
+$("save").onclick=()=>{document.querySelectorAll("[data-k]").forEach(i=>{if(i.value!=="")S.cfg[i.dataset.k]=+i.value});save();render()};
+const awake=()=>navigator.wakeLock&&navigator.wakeLock.request("screen").catch(()=>{});
+$("snd").onclick=()=>{audio=new AudioContext();try{Notification.requestPermission()}catch(e){}awake();$("snd").textContent="Alerts on"};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&audio){awake();audio.resume()}});
+async function loop(){
+  while(true){
+    done=0;
+    const btc=await get("BTC");btcUp=btc?btc.bars.at(-1).c>ema(btc.bars,50):null;
+    for(const sym of LIST){
+      const day=new Date(Date.now()-18e5).toISOString().slice(0,10);
+      if(S.day!==day){if(S.day)S.cfg.dayStart=S.cfg.balance;S.day=day;save();fill()}
+      if(Date.now()-lastPos>30000)await checkPositions();
+      const d=await get(sym);if(d)scanOne(sym,d);done++;render();
+    }
+  }
+}
+fill();render();setInterval(render,5000);loop();
+</script></body></html>
